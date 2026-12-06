@@ -139,6 +139,7 @@ metadata {
 // ========================================
 import java.util.regex.Pattern
 
+@Field static final String LIMIT_DATE_FORMAT = "dd MMM yyyy, hh:mm a"
 @Field static final Pattern TITLE_PATTERN = ~/((\^|\[TITLE=)(.*?)(\^|\]))/
 @Field static final Pattern SOUND_PATTERN = ~/\#([A-Za-z0-9_\-]{1,20})\#/
 @Field static final Pattern SOUND_BRACKET_PATTERN = ~/\[SOUND=(.*?)\]/
@@ -664,6 +665,7 @@ def deviceNotification(message) {
     if (keyFormatIsValid()) {
         try {
             httpPost(params) { response ->
+                updateLimits(response.headers)
                 if(response.status != 200) {
                     log.error "Received HTTP error ${response.status}. Check your keys!"
                 }
@@ -697,6 +699,7 @@ def deviceNotification(message) {
             }
         }
         catch (HttpResponseException e) {
+            updateLimits(e.response?.headers)
             log.error "deviceNotification() - PushOver Server Returned: ${e.message}"
             log.error "deviceNotification() - Response body: ${e.response?.data?.errors}"
         }
@@ -705,6 +708,29 @@ def deviceNotification(message) {
         log.error "deviceNotification() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
 		return
     }
+}
+
+// Every messages.json reply that reaches the account carries the account-wide limit figures in
+// X-Limit-App-Limit, X-Limit-App-Remaining and X-Limit-App-Reset; replies refused earlier (bad
+// token, invalid field) carry none, and those leave the attributes as they are.
+private void updateLimits(headers) {
+    if (headers == null) return
+    def limit = headers."X-Limit-App-Limit"
+    def remaining = headers."X-Limit-App-Remaining"
+    def reset = headers."X-Limit-App-Reset"
+    if (limit == null || remaining == null || reset == null) return
+    try {
+        setLimits(limit as Long, remaining as Long, reset as Long)
+    } catch (NumberFormatException e) {
+        if (logEnable) log.debug "Ignoring unreadable limit headers: ${limit}, ${remaining}, ${reset}"
+    }
+}
+
+private void setLimits(limit, remaining, reset) {
+    sendEvent(name:"messageLimit", value: "${limit}")
+    sendEvent(name:"messagesRemaining", value: "${remaining}")
+    sendEvent(name:"limitReset", value: "${reset}")
+    sendEvent(name:"limitResetDate", value: new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(((long) reset) * 1000)))
 }
 
 def getMsgLimits() {
@@ -722,14 +748,8 @@ def getMsgLimits() {
                 }
                 else {
         	        if (logEnable) log.debug "${response.data}"
-        	        sendEvent(name:"messageLimit", value: "${response.data.limit}")
-        	        sendEvent(name:"messagesRemaining", value: "${response.data.remaining}")
-        	        sendEvent(name:"limitReset", value: "${response.data.reset}")
-        	        SimpleDateFormat sdf = new SimpleDateFormat("dd MMM yyyy, HH:mm a")
-                    long epoch = (long) response.data.reset*1000
-                    Date rDate = new Date(epoch)
-                    sendEvent(name:"limitResetDate", value: sdf.format(rDate))
-                    sendEvent(name:"limitLastUpdated", value: sdf.format(new Date()))
+                    setLimits(response.data.limit, response.data.remaining, response.data.reset)
+                    sendEvent(name:"limitLastUpdated", value: new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date()))
                 }
             }
         } catch (HttpResponseException e) {

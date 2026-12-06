@@ -158,6 +158,11 @@ import java.util.regex.Pattern
 // Constants
 @Field static final int MIN_RETRY_SECONDS = 30
 @Field static final int MAX_EXPIRE_SECONDS = 10800
+// Pushover refuses the whole message (HTTP 400) when url or url_title is longer than this
+@Field static final int MAX_URL_LENGTH = 512
+@Field static final int MAX_URL_TITLE_LENGTH = 100
+@Field static final int MAX_MESSAGE_LENGTH = 1024
+@Field static final String URL_LEFT_OUT_NOTE = "(link left out: longer than 512 characters)"
 @Field static final int DEFAULT_CACHE_TIMEOUT_MS = 30000
 // Consecutive emergency-ack poll errors tolerated before giving up (10 * >=30s floor ~= 5 min)
 @Field static final int MAX_EMERGENCY_POLL_ERRORS = 10
@@ -585,6 +590,32 @@ def deviceNotification(message) {
     if (testingEnable) {
         html = "0"
         if (logEnable) log.debug "Testing mode is ON. Message and any HTML tags will be sent in plain text."
+    }
+
+    // Pushover refuses a url over 512 characters, and a cut URL would point somewhere else: the link
+    // goes into the message when it fits, otherwise a note says it was left out
+    if (url && url.length() > MAX_URL_LENGTH) {
+        String link
+        if (html == "1") {
+            String linkText = urlTitle ?: url
+            link = """<br><a href="${url.replace('"', '%22')}">${linkText.replace('<', '&lt;').replace('>', '&gt;')}</a>"""
+        } else {
+            link = "\n" + (urlTitle ? "${urlTitle}: " : "") + url
+        }
+        if (message.length() + link.length() <= MAX_MESSAGE_LENGTH) {
+            message = message + link
+            log.warn "deviceNotification() - URL longer than ${MAX_URL_LENGTH} characters moved into the message"
+        } else {
+            String note = (html == "1" ? "<br>" : "\n") + URL_LEFT_OUT_NOTE
+            message = message.take(MAX_MESSAGE_LENGTH - note.length()) + note
+            log.warn "deviceNotification() - URL longer than ${MAX_URL_LENGTH} characters left out: it does not fit in the message"
+        }
+        url = null
+        urlTitle = null
+    }
+    if (urlTitle && urlTitle.length() > MAX_URL_TITLE_LENGTH) {
+        log.warn "deviceNotification() - URL title shortened to ${MAX_URL_TITLE_LENGTH} characters"
+        urlTitle = urlTitle.substring(0, MAX_URL_TITLE_LENGTH)
     }
 
     // OPTIMIZATION: Use StringBuilder for HTTP body construction

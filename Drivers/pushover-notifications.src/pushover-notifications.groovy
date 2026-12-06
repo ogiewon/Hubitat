@@ -264,6 +264,10 @@ def getDeviceOptions(){
             log.error "getDeviceOptions() - PushOver Server Returned: ${e.message}"
             log.error "getDeviceOptions() - Response body: ${e.response?.data?.errors}"
         }
+        catch (Exception e) {
+            // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+            log.error "getDeviceOptions() - PushOver Server unreachable: ${e.message}"
+        }
     }
     else {
         log.error "getDeviceOptions() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
@@ -319,6 +323,10 @@ def getSoundOptions() {
         catch (HttpResponseException e) {
             log.error "getSoundOptions() - PushOver Server Returned: ${e.message}"
             log.error "getSoundOptions() - Response body: ${e.response?.data?.errors}"
+        }
+        catch (Exception e) {
+            // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+            log.error "getSoundOptions() - PushOver Server unreachable: ${e.message}"
         }
     }
     else {
@@ -491,8 +499,13 @@ def deviceNotification(message) {
         if (logEnable) log.debug "Getting Notification Image"
         try {
             httpGet("${imageUrl}") { response ->
-                imageData = response.data
-                if (logEnable) log.debug "Notification Image Received (${imageData.available()})"
+                if (response.data instanceof InputStream) {
+                    imageData = response.data
+                    if (logEnable) log.debug "Notification Image Received (${imageData.available()})"
+                } else {
+                    // JSON, HTML or text is parsed by the hub and is no image: send the text alone.
+                    log.warn "Notification image URL did not return an image (${response.contentType}); sending without it"
+                }
             }
         } catch (Exception e) {
             log.warn "Error retrieving notification image: ${e.message}"
@@ -703,6 +716,10 @@ def deviceNotification(message) {
             log.error "deviceNotification() - PushOver Server Returned: ${e.message}"
             log.error "deviceNotification() - Response body: ${e.response?.data?.errors}"
         }
+        catch (Exception e) {
+            // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+            log.error "deviceNotification() - PushOver Server unreachable: ${e.message}"
+        }
     }
     else {
         log.error "deviceNotification() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
@@ -755,6 +772,10 @@ def getMsgLimits() {
         } catch (HttpResponseException e) {
             log.error "getMsgLimits() - PushOver Server Returned: ${e.message}"
             log.error "getMsgLimits() - Response body: ${e.response?.data?.errors}"
+        }
+        catch (Exception e) {
+            // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+            log.error "getMsgLimits() - PushOver Server unreachable: ${e.message}"
         }
     }
     else {
@@ -891,5 +912,9 @@ def cancelEmergencyMessage() {
     } catch (HttpResponseException e) {
         log.error "cancelEmergencyMessage() - PushOver Server Returned: ${e.message}"
         log.error "cancelEmergencyMessage() - Response body: ${e.response?.data?.errors}"
+    }
+    catch (Exception e) {
+        // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+        log.error "cancelEmergencyMessage() - PushOver Server unreachable: ${e.message}"
     }
 }

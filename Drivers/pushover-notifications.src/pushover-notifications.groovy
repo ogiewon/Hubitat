@@ -641,14 +641,19 @@ def deviceNotification(message) {
 
     postBodyBuilder.append("""Content-Disposition: form-data; name="message"\r\n\r\n${message}\r\n----d29vZHNieQ==\r\n""")
 
+    def postBodyTop
+    def postBodyBottom
     if (imageData) {
         postBodyBuilder.append("""Content-Disposition: form-data; name="attachment"; filename="image.jpg"\r\nContent-Type: image/jpeg\r\n\r\n""")
+        postBodyTop = postBodyBuilder.toString()
+        postBodyBottom = """\r\n----d29vZHNieQ==--"""
     } else {
-        postBodyBuilder.append("""\r\n""")
+        // No attachment: the delimiter after the message becomes the closing one, so the body
+        // does not end with an empty part that has no headers.
+        postBodyTop = postBodyBuilder.toString()
+        postBodyTop = postBodyTop.substring(0, postBodyTop.length() - 2)
+        postBodyBottom = """--"""
     }
-
-    def postBodyTop = postBodyBuilder.toString()
-    def postBodyBottom = """\r\n----d29vZHNieQ==--"""
 
     if (logEnable) log.debug "Pushover final message: ${message}"
 

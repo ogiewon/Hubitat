@@ -140,15 +140,17 @@ metadata {
 import java.util.regex.Pattern
 
 @Field static final String LIMIT_DATE_FORMAT = "dd MMM yyyy, hh:mm a"
-@Field static final Pattern TITLE_PATTERN = ~/((\^|\[TITLE=)(.*?)(\^|\]))/
+@Field static final Pattern TITLE_PATTERN = ~/((\^)(.*?)\^|(\[TITLE=)(.*?)\])/
 @Field static final Pattern SOUND_PATTERN = ~/\#([A-Za-z0-9_\-]{1,20})\#/
 @Field static final Pattern SOUND_BRACKET_PATTERN = ~/\[SOUND=(.*?)\]/
-@Field static final Pattern DEVICE_PATTERN = ~/((\*|\[DEVICE=)(.*?)(\*|\]))/
-@Field static final Pattern URL_PATTERN = ~/((\§|\[URL=)(.*?)(\§|\]))/
-@Field static final Pattern URLTITLE_PATTERN = ~/((\¤|\[URLTITLE=)(.*?)(\¤|\]))/
-@Field static final Pattern IMAGE_PATTERN = ~/((\¨|\[IMAGE=)(.*?)(\¨|\]))/
-@Field static final Pattern RETRY_PATTERN = ~/((\©|\[EM\.RETRY=)(\d+)(\©|\]))/
-@Field static final Pattern EM_EXPIRE_PATTERN = ~/((\™|\[EM\.EXPIRE=)(\d+)(\™|\]))/
+@Field static final Pattern DEVICE_PATTERN = ~/((\*)(.*?)\*|(\[DEVICE=)(.*?)\])/
+@Field static final Pattern URL_PATTERN = ~/((\§)(.*?)\§|(\[URL=)(.*?)\])/
+@Field static final Pattern URLTITLE_PATTERN = ~/((\¤)(.*?)\¤|(\[URLTITLE=)(.*?)\])/
+@Field static final Pattern IMAGE_PATTERN = ~/((\¨)(.*?)\¨|(\[IMAGE=)(.*?)\])/
+@Field static final Pattern RETRY_PATTERN = ~/((\©)(\d+)\©|(\[EM\.RETRY=)(\d+)\])/
+@Field static final Pattern EM_EXPIRE_PATTERN = ~/((\™)(\d+)\™|(\[EM\.EXPIRE=)(\d+)\])/
+// Each tag closes with the delimiter it opened with: a symbol tag with the same symbol, a bracket
+// tag with ]. Group 1 is the whole tag; tagValue() reads the value from either form.
 @Field static final Pattern EM_POLL_PATTERN = ~/(\[EM\.POLL=(\d+)\])/
 @Field static final Pattern EM_CALLBACK_PATTERN = ~/(\[EM\.CALLBACK=(.*?)\])/
 @Field static final Pattern TTL_PATTERN = ~/(\[SELFDESTRUCT=(\d+)\])/
@@ -365,6 +367,11 @@ def speak(message, volume = null, voice = null) {
     deviceNotification(message)
 }
 
+// The value of a tag matched by one of the paired patterns above, in either its symbol or bracket form
+private static String tagValue(java.util.regex.Matcher m) {
+    return m.group(3) != null ? m.group(3) : m.group(5)
+}
+
 def deviceNotification(message) {
 
     def customPriority = null
@@ -432,7 +439,7 @@ def deviceNotification(message) {
     // Title
     if((matcher = TITLE_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-    	customTitle = matcher.group(3)
+    	customTitle = tagValue(matcher)
         if(customTitle) {
             title = customTitle
             if (logEnable) log.debug "Pushover processed title (${title}): ${message}"
@@ -457,7 +464,7 @@ def deviceNotification(message) {
     // Device
     if((matcher = DEVICE_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-        customDevice = matcher.group(3).toLowerCase()
+        customDevice = tagValue(matcher).toLowerCase()
         if(customDevice) {
             deviceName = customDevice
             if (logEnable) log.debug "Pushover processed device (${deviceName}): ${message}"
@@ -467,7 +474,7 @@ def deviceNotification(message) {
     // URL
     if((matcher = URL_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-        customUrl = matcher.group(3)
+        customUrl = tagValue(matcher)
         if(customUrl) {
             url = customUrl
             if (logEnable) log.debug "Pushover processed URL (${url}): ${message}"
@@ -477,7 +484,7 @@ def deviceNotification(message) {
     // URL title
     if((matcher = URLTITLE_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-        customUrlTitle = matcher.group(3)
+        customUrlTitle = tagValue(matcher)
         if(customUrlTitle) {
             urlTitle = customUrlTitle
             if (logEnable) log.debug "Pushover processed URL Title (${urlTitle}): ${message}"
@@ -487,7 +494,7 @@ def deviceNotification(message) {
     // Image
     if((matcher = IMAGE_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-        customImageUrl = matcher.group(3)
+        customImageUrl = tagValue(matcher)
         if(customImageUrl) {
             imageUrl = customImageUrl
             if (logEnable) log.debug "Pushover processed image (${imageUrl}): ${message}"
@@ -512,61 +519,58 @@ def deviceNotification(message) {
         }
     }
 
-    // Emergency retry and expire
-    if (priority == "2") {
-        if((matcher = RETRY_PATTERN.matcher(message)).find()){
-            message = message.minus(matcher.group(1)).trim()
-            customRetry = matcher.group(3)
-            if(customRetry){
-                retry = customRetry
-                if (retry.toInteger() < MIN_RETRY_SECONDS) retry = MIN_RETRY_SECONDS
-                if (logEnable) log.debug "Pushover processed emergency retry (${retry}): ${message}"
-            }
-        }
-
-        if((matcher = EM_EXPIRE_PATTERN.matcher(message)).find()){
-            message = message.minus(matcher.group(1)).trim()
-            customExpire = matcher.group(3)
-            if(customExpire){
-                expire = customExpire
-                if (expire.toInteger() < MIN_RETRY_SECONDS) expire = MIN_RETRY_SECONDS
-                if (expire.toInteger() > MAX_EXPIRE_SECONDS) expire = MAX_EXPIRE_SECONDS
-                if (logEnable) log.debug "Pushover processed emergency expire (${expire}): ${message}"
-            }
-        }
-
-        // Emergency acknowledgement poll interval override
-        if((matcher = EM_POLL_PATTERN.matcher(message)).find()){
-            message = message.minus("${matcher[0][1]}").trim()
-            customEmPollInterval = matcher[0][2]
-            if(customEmPollInterval){
-                emPollInterval = customEmPollInterval.toInteger()
-                if (emPollInterval > 0 && emPollInterval < 30){ emPollInterval = 30 }
-                if (logEnable) log.debug "Pushover processed emergency poll interval (${emPollInterval}): " + message
-            }
-        }
-
-        // Emergency acknowledgement callback URL override
-        if((matcher = EM_CALLBACK_PATTERN.matcher(message)).find()){
-            message = message.minus("${matcher[0][1]}").trim()
-            customEmCallbackUrl = matcher[0][2]
-            if(customEmCallbackUrl){
-                emCallbackUrl = customEmCallbackUrl
-                if (logEnable) log.debug "Pushover processed emergency callback URL (${emCallbackUrl}): " + message
-            }
+    // Emergency retry, expire, poll and callback: removed from the text whatever the priority,
+    // used only for an emergency message
+    if((matcher = RETRY_PATTERN.matcher(message)).find()){
+        message = message.minus(matcher.group(1)).trim()
+        customRetry = tagValue(matcher)
+        if(customRetry && priority == "2"){
+            retry = customRetry
+            if (retry.toInteger() < MIN_RETRY_SECONDS) retry = MIN_RETRY_SECONDS
+            if (logEnable) log.debug "Pushover processed emergency retry (${retry}): ${message}"
         }
     }
 
-    // TTL Time to Live
-    if (priority != "2") {
-        if((matcher = TTL_PATTERN.matcher(message)).find()){
-            message = message.minus(matcher.group(1)).trim()
-            customTTL = matcher.group(2)
-            if(customTTL){
-                ttl = customTTL
-                if (ttl.toInteger() < 0) ttl = 0
-                if (logEnable) log.debug "Pushover processed TTL (${ttl}): ${message}"
-            }
+    if((matcher = EM_EXPIRE_PATTERN.matcher(message)).find()){
+        message = message.minus(matcher.group(1)).trim()
+        customExpire = tagValue(matcher)
+        if(customExpire && priority == "2"){
+            expire = customExpire
+            if (expire.toInteger() < MIN_RETRY_SECONDS) expire = MIN_RETRY_SECONDS
+            if (expire.toInteger() > MAX_EXPIRE_SECONDS) expire = MAX_EXPIRE_SECONDS
+            if (logEnable) log.debug "Pushover processed emergency expire (${expire}): ${message}"
+        }
+    }
+
+    // Emergency acknowledgement poll interval override
+    if((matcher = EM_POLL_PATTERN.matcher(message)).find()){
+        message = message.minus("${matcher[0][1]}").trim()
+        customEmPollInterval = matcher[0][2]
+        if(customEmPollInterval && priority == "2"){
+            emPollInterval = customEmPollInterval.toInteger()
+            if (emPollInterval > 0 && emPollInterval < 30){ emPollInterval = 30 }
+            if (logEnable) log.debug "Pushover processed emergency poll interval (${emPollInterval}): " + message
+        }
+    }
+
+    // Emergency acknowledgement callback URL override
+    if((matcher = EM_CALLBACK_PATTERN.matcher(message)).find()){
+        message = message.minus("${matcher[0][1]}").trim()
+        customEmCallbackUrl = matcher[0][2]
+        if(customEmCallbackUrl && priority == "2"){
+            emCallbackUrl = customEmCallbackUrl
+            if (logEnable) log.debug "Pushover processed emergency callback URL (${emCallbackUrl}): " + message
+        }
+    }
+
+    // TTL Time to Live: removed from the text whatever the priority, not used for an emergency message
+    if((matcher = TTL_PATTERN.matcher(message)).find()){
+        message = message.minus(matcher.group(1)).trim()
+        customTTL = matcher.group(2)
+        if(customTTL && priority != "2"){
+            ttl = customTTL
+            if (ttl.toInteger() < 0) ttl = 0
+            if (logEnable) log.debug "Pushover processed TTL (${ttl}): ${message}"
         }
     }
 
@@ -595,7 +599,7 @@ def deviceNotification(message) {
     if (urlTitle) {
         postBodyBuilder.append("""Content-Disposition: form-data; name="url_title"\r\n\r\n${urlTitle}\r\n----d29vZHNieQ==\r\n""")
     }
-    if (deviceName == "ALL") deviceName = null
+    if ("ALL".equalsIgnoreCase(deviceName as String)) deviceName = null
     if (deviceName) {
         postBodyBuilder.append("""Content-Disposition: form-data; name="device"\r\n\r\n${deviceName}\r\n----d29vZHNieQ==\r\n""")
     }

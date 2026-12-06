@@ -277,7 +277,7 @@ def getDeviceOptions(){
         }
     }
     else {
-        log.error "getDeviceOptions() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "getDeviceOptions() - API key or User key is not properly formatted (30 letters and digits each)!"
     }
 
     return deviceOptions
@@ -297,11 +297,15 @@ def getCachedDeviceOptions() {
 
         if (logEnable) log.debug "Device options cache expired, fetching fresh data..."
 
-        // Update our cache
-        atomicState.cachedDeviceOptions = getDeviceOptions()
-        atomicState.lastDeviceOptionsFetch = currentTime
-
-        if (logEnable) log.debug "Cache updated with new device options"
+        // An empty list means the fetch failed: keep what was cached and try again next time
+        def fresh = getDeviceOptions()
+        if (fresh) {
+            atomicState.cachedDeviceOptions = fresh
+            atomicState.lastDeviceOptionsFetch = currentTime
+            if (logEnable) log.debug "Cache updated with new device options"
+        } else if (atomicState.cachedDeviceOptions == null) {
+            return fresh
+        }
 	} else {
         if (logEnable) log.debug "Using cached device options (age=${currentTime - atomicState.lastDeviceOptionsFetch})"
     }
@@ -337,7 +341,7 @@ def getSoundOptions() {
         }
     }
     else {
-        log.error "getSoundOptions() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "getSoundOptions() - API key or User key is not properly formatted (30 letters and digits each)!"
     }
 
     return myOptions
@@ -356,11 +360,15 @@ def getCachedSoundOptions() {
 
         if (logEnable) log.debug "Sound options cache expired, fetching fresh data..."
 
-        // Get fresh sound options and update cache
-        atomicState.cachedSoundOptions = getSoundOptions()
-        atomicState.lastSoundOptionsFetch = currentTime
-
-        if (logEnable) log.debug "Cache updated with new sound options"
+        // An empty list means the fetch failed: keep what was cached and try again next time
+        def fresh = getSoundOptions()
+        if (fresh) {
+            atomicState.cachedSoundOptions = fresh
+            atomicState.lastSoundOptionsFetch = currentTime
+            if (logEnable) log.debug "Cache updated with new sound options"
+        } else if (atomicState.cachedSoundOptions == null) {
+            return fresh
+        }
     } else {
         if (logEnable) log.debug "Using cached sound options (age=${currentTime - atomicState.lastSoundOptionsFetch})"
     }
@@ -378,6 +386,10 @@ private static String tagValue(java.util.regex.Matcher m) {
 }
 
 def deviceNotification(message) {
+    if (message == null) {
+        log.warn "deviceNotification() - No message text; nothing sent"
+        return
+    }
 
     def customPriority = null
     def customTitle = null
@@ -554,6 +566,7 @@ def deviceNotification(message) {
         if(customEmPollInterval && priority == "2"){
             emPollInterval = customEmPollInterval.toInteger()
             if (emPollInterval > 0 && emPollInterval < 30){ emPollInterval = 30 }
+            if (emPollInterval > 300){ emPollInterval = 300 }
             if (logEnable) log.debug "Pushover processed emergency poll interval (${emPollInterval}): " + message
         }
     }
@@ -573,8 +586,7 @@ def deviceNotification(message) {
         message = message.minus(matcher.group(1)).trim()
         customTTL = matcher.group(2)
         if(customTTL && priority != "2"){
-            ttl = customTTL
-            if (ttl.toInteger() < 0) ttl = 0
+            ttl = customTTL.toInteger()
             if (logEnable) log.debug "Pushover processed TTL (${ttl}): ${message}"
         }
     }
@@ -762,7 +774,7 @@ def deviceNotification(message) {
         }
     }
     else {
-        log.error "deviceNotification() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "deviceNotification() - API key or User key is not properly formatted (30 letters and digits each)!"
 		return
     }
 }
@@ -819,7 +831,7 @@ def getMsgLimits() {
         }
     }
     else {
-        log.error "getMsgLimits() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "getMsgLimits() - API key or User key is not properly formatted (30 letters and digits each)!"
 		return
     }
 }
@@ -926,7 +938,7 @@ def cancelEmergencyMessage() {
     }
 
     if (!keyFormatIsValid()) {
-        log.error "cancelEmergencyMessage() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "cancelEmergencyMessage() - API key or User key is not properly formatted (30 letters and digits each)!"
         return
     }
 

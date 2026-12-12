@@ -35,6 +35,7 @@
 *       2026-05-22 @hubitrep             Guard null/blank custom HTML open/close chars in [HTML] processing to prevent NullPointerException (and message corruption) when those preferences were never persisted
 *       2026-10-06 @hubitrep             Emergency ack polling now survives transient errors: a 5xx/429/timeout retries (bounded by a consecutive-error cap) and keeps the receipt, instead of silently abandoning polling on the first blip. A 404 (receipt gone) is terminal
 *       2026-11-26 @neerav.modi          Fix 400 error in deviceNotification() from unquoted multipart boundary
+*       2026-12-11 @hubitrep             Network errors no longer escape (the device page keeps its preferences); a non-image attachment sends the text alone; formatting codes no longer swallow or leak text; an over-long URL goes into the message instead of losing it; the limit attributes update from every reply; limitResetDate uses a 12-hour clock; text messages end with the multipart closing delimiter
 *
 *   Inspired by original work for SmartThings by: Zachary Priddy, https://zpriddy.com, me@zpriddy.com
 *
@@ -82,7 +83,7 @@ import java.text.SimpleDateFormat
 import groovyx.net.http.HttpResponseException
 import groovy.transform.Field
 
-def version() {return "v1.0.20261126"}
+def version() {return "v1.0.20261211"}
 
 metadata {
     definition (name: "Pushover", namespace: "ogiewon", author: "Dan Ogorchock", importUrl: "https://raw.githubusercontent.com/ogiewon/Hubitat/master/Drivers/pushover-notifications.src/pushover-notifications.groovy", singleThreaded:true) {
@@ -139,15 +140,18 @@ metadata {
 // ========================================
 import java.util.regex.Pattern
 
-@Field static final Pattern TITLE_PATTERN = ~/((\^|\[TITLE=)(.*?)(\^|\]))/
+@Field static final String LIMIT_DATE_FORMAT = "dd MMM yyyy, hh:mm a"
+@Field static final Pattern TITLE_PATTERN = ~/((\^)(.*?)\^|(\[TITLE=)(.*?)\])/
 @Field static final Pattern SOUND_PATTERN = ~/\#([A-Za-z0-9_\-]{1,20})\#/
 @Field static final Pattern SOUND_BRACKET_PATTERN = ~/\[SOUND=(.*?)\]/
-@Field static final Pattern DEVICE_PATTERN = ~/((\*|\[DEVICE=)(.*?)(\*|\]))/
-@Field static final Pattern URL_PATTERN = ~/((\§|\[URL=)(.*?)(\§|\]))/
-@Field static final Pattern URLTITLE_PATTERN = ~/((\¤|\[URLTITLE=)(.*?)(\¤|\]))/
-@Field static final Pattern IMAGE_PATTERN = ~/((\¨|\[IMAGE=)(.*?)(\¨|\]))/
-@Field static final Pattern RETRY_PATTERN = ~/((\©|\[EM\.RETRY=)(\d+)(\©|\]))/
-@Field static final Pattern EM_EXPIRE_PATTERN = ~/((\™|\[EM\.EXPIRE=)(\d+)(\™|\]))/
+@Field static final Pattern DEVICE_PATTERN = ~/((\*)(.*?)\*|(\[DEVICE=)(.*?)\])/
+@Field static final Pattern URL_PATTERN = ~/((\§)(.*?)\§|(\[URL=)(.*?)\])/
+@Field static final Pattern URLTITLE_PATTERN = ~/((\¤)(.*?)\¤|(\[URLTITLE=)(.*?)\])/
+@Field static final Pattern IMAGE_PATTERN = ~/((\¨)(.*?)\¨|(\[IMAGE=)(.*?)\])/
+@Field static final Pattern RETRY_PATTERN = ~/((\©)(\d+)\©|(\[EM\.RETRY=)(\d+)\])/
+@Field static final Pattern EM_EXPIRE_PATTERN = ~/((\™)(\d+)\™|(\[EM\.EXPIRE=)(\d+)\])/
+// Each tag closes with the delimiter it opened with: a symbol tag with the same symbol, a bracket
+// tag with ]. Group 1 is the whole tag; tagValue() reads the value from either form.
 @Field static final Pattern EM_POLL_PATTERN = ~/(\[EM\.POLL=(\d+)\])/
 @Field static final Pattern EM_CALLBACK_PATTERN = ~/(\[EM\.CALLBACK=(.*?)\])/
 @Field static final Pattern TTL_PATTERN = ~/(\[SELFDESTRUCT=(\d+)\])/
@@ -155,6 +159,11 @@ import java.util.regex.Pattern
 // Constants
 @Field static final int MIN_RETRY_SECONDS = 30
 @Field static final int MAX_EXPIRE_SECONDS = 10800
+// Pushover refuses the whole message (HTTP 400) when url or url_title is longer than this
+@Field static final int MAX_URL_LENGTH = 512
+@Field static final int MAX_URL_TITLE_LENGTH = 100
+@Field static final int MAX_MESSAGE_LENGTH = 1024
+@Field static final String URL_LEFT_OUT_NOTE = "(link left out: longer than 512 characters)"
 @Field static final int DEFAULT_CACHE_TIMEOUT_MS = 30000
 // Consecutive emergency-ack poll errors tolerated before giving up (10 * >=30s floor ~= 5 min)
 @Field static final int MAX_EMERGENCY_POLL_ERRORS = 10
@@ -263,9 +272,13 @@ def getDeviceOptions(){
             log.error "getDeviceOptions() - PushOver Server Returned: ${e.message}"
             log.error "getDeviceOptions() - Response body: ${e.response?.data?.errors}"
         }
+        catch (Exception e) {
+            // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+            log.error "getDeviceOptions() - PushOver Server unreachable: ${e.message}"
+        }
     }
     else {
-        log.error "getDeviceOptions() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "getDeviceOptions() - API key or User key is not properly formatted (30 letters and digits each)!"
     }
 
     return deviceOptions
@@ -285,11 +298,15 @@ def getCachedDeviceOptions() {
 
         if (logEnable) log.debug "Device options cache expired, fetching fresh data..."
 
-        // Update our cache
-        atomicState.cachedDeviceOptions = getDeviceOptions()
-        atomicState.lastDeviceOptionsFetch = currentTime
-
-        if (logEnable) log.debug "Cache updated with new device options"
+        // An empty list means the fetch failed: keep what was cached and try again next time
+        def fresh = getDeviceOptions()
+        if (fresh) {
+            atomicState.cachedDeviceOptions = fresh
+            atomicState.lastDeviceOptionsFetch = currentTime
+            if (logEnable) log.debug "Cache updated with new device options"
+        } else if (atomicState.cachedDeviceOptions == null) {
+            return fresh
+        }
 	} else {
         if (logEnable) log.debug "Using cached device options (age=${currentTime - atomicState.lastDeviceOptionsFetch})"
     }
@@ -319,9 +336,13 @@ def getSoundOptions() {
             log.error "getSoundOptions() - PushOver Server Returned: ${e.message}"
             log.error "getSoundOptions() - Response body: ${e.response?.data?.errors}"
         }
+        catch (Exception e) {
+            // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+            log.error "getSoundOptions() - PushOver Server unreachable: ${e.message}"
+        }
     }
     else {
-        log.error "getSoundOptions() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "getSoundOptions() - API key or User key is not properly formatted (30 letters and digits each)!"
     }
 
     return myOptions
@@ -340,11 +361,15 @@ def getCachedSoundOptions() {
 
         if (logEnable) log.debug "Sound options cache expired, fetching fresh data..."
 
-        // Get fresh sound options and update cache
-        atomicState.cachedSoundOptions = getSoundOptions()
-        atomicState.lastSoundOptionsFetch = currentTime
-
-        if (logEnable) log.debug "Cache updated with new sound options"
+        // An empty list means the fetch failed: keep what was cached and try again next time
+        def fresh = getSoundOptions()
+        if (fresh) {
+            atomicState.cachedSoundOptions = fresh
+            atomicState.lastSoundOptionsFetch = currentTime
+            if (logEnable) log.debug "Cache updated with new sound options"
+        } else if (atomicState.cachedSoundOptions == null) {
+            return fresh
+        }
     } else {
         if (logEnable) log.debug "Using cached sound options (age=${currentTime - atomicState.lastSoundOptionsFetch})"
     }
@@ -356,7 +381,16 @@ def speak(message, volume = null, voice = null) {
     deviceNotification(message)
 }
 
+// The value of a tag matched by one of the paired patterns above, in either its symbol or bracket form
+private static String tagValue(java.util.regex.Matcher m) {
+    return m.group(3) != null ? m.group(3) : m.group(5)
+}
+
 def deviceNotification(message) {
+    if (message == null) {
+        log.warn "deviceNotification() - No message text; nothing sent"
+        return
+    }
 
     def customPriority = null
     def customTitle = null
@@ -423,7 +457,7 @@ def deviceNotification(message) {
     // Title
     if((matcher = TITLE_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-    	customTitle = matcher.group(3)
+    	customTitle = tagValue(matcher)
         if(customTitle) {
             title = customTitle
             if (logEnable) log.debug "Pushover processed title (${title}): ${message}"
@@ -448,7 +482,7 @@ def deviceNotification(message) {
     // Device
     if((matcher = DEVICE_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-        customDevice = matcher.group(3).toLowerCase()
+        customDevice = tagValue(matcher).toLowerCase()
         if(customDevice) {
             deviceName = customDevice
             if (logEnable) log.debug "Pushover processed device (${deviceName}): ${message}"
@@ -458,7 +492,7 @@ def deviceNotification(message) {
     // URL
     if((matcher = URL_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-        customUrl = matcher.group(3)
+        customUrl = tagValue(matcher)
         if(customUrl) {
             url = customUrl
             if (logEnable) log.debug "Pushover processed URL (${url}): ${message}"
@@ -468,7 +502,7 @@ def deviceNotification(message) {
     // URL title
     if((matcher = URLTITLE_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-        customUrlTitle = matcher.group(3)
+        customUrlTitle = tagValue(matcher)
         if(customUrlTitle) {
             urlTitle = customUrlTitle
             if (logEnable) log.debug "Pushover processed URL Title (${urlTitle}): ${message}"
@@ -478,7 +512,7 @@ def deviceNotification(message) {
     // Image
     if((matcher = IMAGE_PATTERN.matcher(message)).find()){
         message = message.minus(matcher.group(1)).trim()
-        customImageUrl = matcher.group(3)
+        customImageUrl = tagValue(matcher)
         if(customImageUrl) {
             imageUrl = customImageUrl
             if (logEnable) log.debug "Pushover processed image (${imageUrl}): ${message}"
@@ -490,69 +524,71 @@ def deviceNotification(message) {
         if (logEnable) log.debug "Getting Notification Image"
         try {
             httpGet("${imageUrl}") { response ->
-                imageData = response.data
-                if (logEnable) log.debug "Notification Image Received (${imageData.available()})"
+                if (response.data instanceof InputStream) {
+                    imageData = response.data
+                    if (logEnable) log.debug "Notification Image Received (${imageData.available()})"
+                } else {
+                    // JSON, HTML or text is parsed by the hub and is no image: send the text alone.
+                    log.warn "Notification image URL did not return an image (${response.contentType}); sending without it"
+                }
             }
         } catch (Exception e) {
             log.warn "Error retrieving notification image: ${e.message}"
         }
     }
 
-    // Emergency retry and expire
-    if (priority == "2") {
-        if((matcher = RETRY_PATTERN.matcher(message)).find()){
-            message = message.minus(matcher.group(1)).trim()
-            customRetry = matcher.group(3)
-            if(customRetry){
-                retry = customRetry
-                if (retry.toInteger() < MIN_RETRY_SECONDS) retry = MIN_RETRY_SECONDS
-                if (logEnable) log.debug "Pushover processed emergency retry (${retry}): ${message}"
-            }
-        }
-
-        if((matcher = EM_EXPIRE_PATTERN.matcher(message)).find()){
-            message = message.minus(matcher.group(1)).trim()
-            customExpire = matcher.group(3)
-            if(customExpire){
-                expire = customExpire
-                if (expire.toInteger() < MIN_RETRY_SECONDS) expire = MIN_RETRY_SECONDS
-                if (expire.toInteger() > MAX_EXPIRE_SECONDS) expire = MAX_EXPIRE_SECONDS
-                if (logEnable) log.debug "Pushover processed emergency expire (${expire}): ${message}"
-            }
-        }
-
-        // Emergency acknowledgement poll interval override
-        if((matcher = EM_POLL_PATTERN.matcher(message)).find()){
-            message = message.minus("${matcher[0][1]}").trim()
-            customEmPollInterval = matcher[0][2]
-            if(customEmPollInterval){
-                emPollInterval = customEmPollInterval.toInteger()
-                if (emPollInterval > 0 && emPollInterval < 30){ emPollInterval = 30 }
-                if (logEnable) log.debug "Pushover processed emergency poll interval (${emPollInterval}): " + message
-            }
-        }
-
-        // Emergency acknowledgement callback URL override
-        if((matcher = EM_CALLBACK_PATTERN.matcher(message)).find()){
-            message = message.minus("${matcher[0][1]}").trim()
-            customEmCallbackUrl = matcher[0][2]
-            if(customEmCallbackUrl){
-                emCallbackUrl = customEmCallbackUrl
-                if (logEnable) log.debug "Pushover processed emergency callback URL (${emCallbackUrl}): " + message
-            }
+    // Emergency retry, expire, poll and callback: removed from the text whatever the priority,
+    // used only for an emergency message
+    if((matcher = RETRY_PATTERN.matcher(message)).find()){
+        message = message.minus(matcher.group(1)).trim()
+        customRetry = tagValue(matcher)
+        if(customRetry && priority == "2"){
+            retry = customRetry
+            if (retry.toInteger() < MIN_RETRY_SECONDS) retry = MIN_RETRY_SECONDS
+            if (logEnable) log.debug "Pushover processed emergency retry (${retry}): ${message}"
         }
     }
 
-    // TTL Time to Live
-    if (priority != "2") {
-        if((matcher = TTL_PATTERN.matcher(message)).find()){
-            message = message.minus(matcher.group(1)).trim()
-            customTTL = matcher.group(2)
-            if(customTTL){
-                ttl = customTTL
-                if (ttl.toInteger() < 0) ttl = 0
-                if (logEnable) log.debug "Pushover processed TTL (${ttl}): ${message}"
-            }
+    if((matcher = EM_EXPIRE_PATTERN.matcher(message)).find()){
+        message = message.minus(matcher.group(1)).trim()
+        customExpire = tagValue(matcher)
+        if(customExpire && priority == "2"){
+            expire = customExpire
+            if (expire.toInteger() < MIN_RETRY_SECONDS) expire = MIN_RETRY_SECONDS
+            if (expire.toInteger() > MAX_EXPIRE_SECONDS) expire = MAX_EXPIRE_SECONDS
+            if (logEnable) log.debug "Pushover processed emergency expire (${expire}): ${message}"
+        }
+    }
+
+    // Emergency acknowledgement poll interval override
+    if((matcher = EM_POLL_PATTERN.matcher(message)).find()){
+        message = message.minus("${matcher[0][1]}").trim()
+        customEmPollInterval = matcher[0][2]
+        if(customEmPollInterval && priority == "2"){
+            emPollInterval = customEmPollInterval.toInteger()
+            if (emPollInterval > 0 && emPollInterval < 30){ emPollInterval = 30 }
+            if (emPollInterval > 300){ emPollInterval = 300 }
+            if (logEnable) log.debug "Pushover processed emergency poll interval (${emPollInterval}): " + message
+        }
+    }
+
+    // Emergency acknowledgement callback URL override
+    if((matcher = EM_CALLBACK_PATTERN.matcher(message)).find()){
+        message = message.minus("${matcher[0][1]}").trim()
+        customEmCallbackUrl = matcher[0][2]
+        if(customEmCallbackUrl && priority == "2"){
+            emCallbackUrl = customEmCallbackUrl
+            if (logEnable) log.debug "Pushover processed emergency callback URL (${emCallbackUrl}): " + message
+        }
+    }
+
+    // TTL Time to Live: removed from the text whatever the priority, not used for an emergency message
+    if((matcher = TTL_PATTERN.matcher(message)).find()){
+        message = message.minus(matcher.group(1)).trim()
+        customTTL = matcher.group(2)
+        if(customTTL && priority != "2"){
+            ttl = customTTL.toInteger()
+            if (logEnable) log.debug "Pushover processed TTL (${ttl}): ${message}"
         }
     }
 
@@ -569,6 +605,32 @@ def deviceNotification(message) {
         if (logEnable) log.debug "Testing mode is ON. Message and any HTML tags will be sent in plain text."
     }
 
+    // Pushover refuses a url over 512 characters, and a cut URL would point somewhere else: the link
+    // goes into the message when it fits, otherwise a note says it was left out
+    if (url && url.length() > MAX_URL_LENGTH) {
+        String link
+        if (html == "1") {
+            String linkText = urlTitle ?: url
+            link = """<br><a href="${url.replace('"', '%22')}">${linkText.replace('<', '&lt;').replace('>', '&gt;')}</a>"""
+        } else {
+            link = "\n" + (urlTitle ? "${urlTitle}: " : "") + url
+        }
+        if (message.length() + link.length() <= MAX_MESSAGE_LENGTH) {
+            message = message + link
+            log.warn "deviceNotification() - URL longer than ${MAX_URL_LENGTH} characters moved into the message"
+        } else {
+            String note = (html == "1" ? "<br>" : "\n") + URL_LEFT_OUT_NOTE
+            message = message.take(MAX_MESSAGE_LENGTH - note.length()) + note
+            log.warn "deviceNotification() - URL longer than ${MAX_URL_LENGTH} characters left out: it does not fit in the message"
+        }
+        url = null
+        urlTitle = null
+    }
+    if (urlTitle && urlTitle.length() > MAX_URL_TITLE_LENGTH) {
+        log.warn "deviceNotification() - URL title shortened to ${MAX_URL_TITLE_LENGTH} characters"
+        urlTitle = urlTitle.substring(0, MAX_URL_TITLE_LENGTH)
+    }
+
     // OPTIMIZATION: Use StringBuilder for HTTP body construction
     def postBodyBuilder = new StringBuilder("""----d29vZHNieQ==\r\nContent-Disposition: form-data; name="user"\r\n\r\n$userKey\r\n----d29vZHNieQ==\r\nContent-Disposition: form-data; name="token"\r\n\r\n$apiKey\r\n----d29vZHNieQ==\r\n""")
 
@@ -581,7 +643,7 @@ def deviceNotification(message) {
     if (urlTitle) {
         postBodyBuilder.append("""Content-Disposition: form-data; name="url_title"\r\n\r\n${urlTitle}\r\n----d29vZHNieQ==\r\n""")
     }
-    if (deviceName == "ALL") deviceName = null
+    if ("ALL".equalsIgnoreCase(deviceName as String)) deviceName = null
     if (deviceName) {
         postBodyBuilder.append("""Content-Disposition: form-data; name="device"\r\n\r\n${deviceName}\r\n----d29vZHNieQ==\r\n""")
     }
@@ -627,14 +689,19 @@ def deviceNotification(message) {
 
     postBodyBuilder.append("""Content-Disposition: form-data; name="message"\r\n\r\n${message}\r\n----d29vZHNieQ==\r\n""")
 
+    def postBodyTop
+    def postBodyBottom
     if (imageData) {
         postBodyBuilder.append("""Content-Disposition: form-data; name="attachment"; filename="image.jpg"\r\nContent-Type: image/jpeg\r\n\r\n""")
+        postBodyTop = postBodyBuilder.toString()
+        postBodyBottom = """\r\n----d29vZHNieQ==--"""
     } else {
-        postBodyBuilder.append("""\r\n""")
+        // No attachment: the delimiter after the message becomes the closing one, so the body
+        // does not end with an empty part that has no headers.
+        postBodyTop = postBodyBuilder.toString()
+        postBodyTop = postBodyTop.substring(0, postBodyTop.length() - 2)
+        postBodyBottom = """--"""
     }
-
-    def postBodyTop = postBodyBuilder.toString()
-    def postBodyBottom = """\r\n----d29vZHNieQ==--"""
 
     if (logEnable) log.debug "Pushover final message: ${message}"
 
@@ -664,6 +731,7 @@ def deviceNotification(message) {
     if (keyFormatIsValid()) {
         try {
             httpPost(params) { response ->
+                updateLimits(response.headers)
                 if(response.status != 200) {
                     log.error "Received HTTP error ${response.status}. Check your keys!"
                 }
@@ -697,14 +765,42 @@ def deviceNotification(message) {
             }
         }
         catch (HttpResponseException e) {
+            updateLimits(e.response?.headers)
             log.error "deviceNotification() - PushOver Server Returned: ${e.message}"
             log.error "deviceNotification() - Response body: ${e.response?.data?.errors}"
         }
+        catch (Exception e) {
+            // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+            log.error "deviceNotification() - PushOver Server unreachable: ${e.message}"
+        }
     }
     else {
-        log.error "deviceNotification() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "deviceNotification() - API key or User key is not properly formatted (30 letters and digits each)!"
 		return
     }
+}
+
+// Every messages.json reply that reaches the account carries the account-wide limit figures in
+// X-Limit-App-Limit, X-Limit-App-Remaining and X-Limit-App-Reset; replies refused earlier (bad
+// token, invalid field) carry none, and those leave the attributes as they are.
+private void updateLimits(headers) {
+    if (headers == null) return
+    def limit = headers."X-Limit-App-Limit"
+    def remaining = headers."X-Limit-App-Remaining"
+    def reset = headers."X-Limit-App-Reset"
+    if (limit == null || remaining == null || reset == null) return
+    try {
+        setLimits(limit as Long, remaining as Long, reset as Long)
+    } catch (NumberFormatException e) {
+        if (logEnable) log.debug "Ignoring unreadable limit headers: ${limit}, ${remaining}, ${reset}"
+    }
+}
+
+private void setLimits(limit, remaining, reset) {
+    sendEvent(name:"messageLimit", value: "${limit}")
+    sendEvent(name:"messagesRemaining", value: "${remaining}")
+    sendEvent(name:"limitReset", value: "${reset}")
+    sendEvent(name:"limitResetDate", value: new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(((long) reset) * 1000)))
 }
 
 def getMsgLimits() {
@@ -722,23 +818,21 @@ def getMsgLimits() {
                 }
                 else {
         	        if (logEnable) log.debug "${response.data}"
-        	        sendEvent(name:"messageLimit", value: "${response.data.limit}")
-        	        sendEvent(name:"messagesRemaining", value: "${response.data.remaining}")
-        	        sendEvent(name:"limitReset", value: "${response.data.reset}")
-        	        SimpleDateFormat sdf = new SimpleDateFormat("dd MMM yyyy, HH:mm a")
-                    long epoch = (long) response.data.reset*1000
-                    Date rDate = new Date(epoch)
-                    sendEvent(name:"limitResetDate", value: sdf.format(rDate))
-                    sendEvent(name:"limitLastUpdated", value: sdf.format(new Date()))
+                    setLimits(response.data.limit, response.data.remaining, response.data.reset)
+                    sendEvent(name:"limitLastUpdated", value: new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date()))
                 }
             }
         } catch (HttpResponseException e) {
             log.error "getMsgLimits() - PushOver Server Returned: ${e.message}"
             log.error "getMsgLimits() - Response body: ${e.response?.data?.errors}"
         }
+        catch (Exception e) {
+            // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+            log.error "getMsgLimits() - PushOver Server unreachable: ${e.message}"
+        }
     }
     else {
-        log.error "getMsgLimits() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "getMsgLimits() - API key or User key is not properly formatted (30 letters and digits each)!"
 		return
     }
 }
@@ -845,7 +939,7 @@ def cancelEmergencyMessage() {
     }
 
     if (!keyFormatIsValid()) {
-        log.error "cancelEmergencyMessage() - API key '${apiKey}' or User key '${userKey}' is not properly formatted!"
+        log.error "cancelEmergencyMessage() - API key or User key is not properly formatted (30 letters and digits each)!"
         return
     }
 
@@ -871,5 +965,9 @@ def cancelEmergencyMessage() {
     } catch (HttpResponseException e) {
         log.error "cancelEmergencyMessage() - PushOver Server Returned: ${e.message}"
         log.error "cancelEmergencyMessage() - Response body: ${e.response?.data?.errors}"
+    }
+    catch (Exception e) {
+        // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
+        log.error "cancelEmergencyMessage() - PushOver Server unreachable: ${e.message}"
     }
 }

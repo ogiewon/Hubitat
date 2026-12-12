@@ -35,6 +35,7 @@
 *       2026-05-22 @hubitrep             Guard null/blank custom HTML open/close chars in [HTML] processing to prevent NullPointerException (and message corruption) when those preferences were never persisted
 *       2026-10-06 @hubitrep             Emergency ack polling now survives transient errors: a 5xx/429/timeout retries (bounded by a consecutive-error cap) and keeps the receipt, instead of silently abandoning polling on the first blip. A 404 (receipt gone) is terminal
 *       2026-11-26 @neerav.modi          Fix 400 error in deviceNotification() from unquoted multipart boundary
+*       2026-12-11 @hubitrep             Network errors no longer escape (the device page keeps its preferences); a non-image attachment sends the text alone; formatting codes no longer swallow or leak text; an over-long URL goes into the message instead of losing it; the limit attributes update from every reply; limitResetDate uses a 12-hour clock; text messages end with the multipart closing delimiter
 *
 *   Inspired by original work for SmartThings by: Zachary Priddy, https://zpriddy.com, me@zpriddy.com
 *
@@ -82,7 +83,7 @@ import java.text.SimpleDateFormat
 import groovyx.net.http.HttpResponseException
 import groovy.transform.Field
 
-def version() {return "v1.0.20261126"}
+def version() {return "v1.0.20261211"}
 
 metadata {
     definition (name: "Pushover", namespace: "ogiewon", author: "Dan Ogorchock", importUrl: "https://raw.githubusercontent.com/ogiewon/Hubitat/master/Drivers/pushover-notifications.src/pushover-notifications.groovy", singleThreaded:true) {

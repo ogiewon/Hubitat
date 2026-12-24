@@ -36,6 +36,8 @@
 *       2026-10-06 @hubitrep             Emergency ack polling now survives transient errors: a 5xx/429/timeout retries (bounded by a consecutive-error cap) and keeps the receipt, instead of silently abandoning polling on the first blip. A 404 (receipt gone) is terminal
 *       2026-11-26 @neerav.modi          Fix 400 error in deviceNotification() from unquoted multipart boundary
 *       2026-12-11 @hubitrep             Network errors no longer escape (the device page keeps its preferences); a non-image attachment sends the text alone; formatting codes no longer swallow or leak text; an over-long URL goes into the message instead of losing it; the limit attributes update from every reply; limitResetDate uses a 12-hour clock; text messages end with the multipart closing delimiter
+*       2026-12-12 @hubitrep             After a 429 (monthly quota used up), sends are held until the quota resets instead of being refused one by one; getMsgLimits showing messages left lifts the hold
+*       2026-12-24 @hubitrep             Optional encrypted storage for the API and User keys, off by default; turning it off writes the keys back to their settings, so switching to another Pushover driver still works
 *
 *   Inspired by original work for SmartThings by: Zachary Priddy, https://zpriddy.com, me@zpriddy.com
 *
@@ -80,10 +82,12 @@
 */
 
 import java.text.SimpleDateFormat
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import groovyx.net.http.HttpResponseException
 import groovy.transform.Field
 
-def version() {return "v1.0.20261211"}
+def version() {return "v1.0.20261224"}
 
 metadata {
     definition (name: "Pushover", namespace: "ogiewon", author: "Dan Ogorchock", importUrl: "https://raw.githubusercontent.com/ogiewon/Hubitat/master/Drivers/pushover-notifications.src/pushover-notifications.groovy", singleThreaded:true) {
@@ -108,8 +112,10 @@ metadata {
     }
 
     preferences {
-        input name: "apiKey", type: "text", title: "API Key:", description: "Pushover API Key", required: true
-        input name: "userKey", type: "text", title: "User Key:", description: "Pushover User Key", required: true
+        // With encryptKeys on, the keys are stored encrypted and their fields cleared on Save; a blank field keeps the stored key
+        input name: "apiKey", type: encryptKeys ? "password" : "text", title: "API Key:" + storedKeyHint("apiKey"), description: "Pushover API Key", required: !state.apiKeyEnc
+        input name: "userKey", type: encryptKeys ? "password" : "text", title: "User Key:" + storedKeyHint("userKey"), description: "Pushover User Key", required: !state.userKeyEnc
+        input name: "encryptKeys", type: "bool", title: "Store the API and User keys encrypted", description: "The keys no longer show on this page or in the device data. Turn this off and Save before switching this device to another driver, such as the built-in Pushover driver, or before making the backup for a move to a new hub. Otherwise both keys must be entered again.", defaultValue: false
         input name: "cacheRefreshInterval", type: "number", title: "Set cache refresh interval (seconds)", description: "Must be high enough to avoid throttling by Pushover API server", required: true, range: "30..10800", defaultValue: 30
        	if (keyFormatIsValid()) {
             def deviceOptions = getCachedDeviceOptions()
@@ -167,6 +173,12 @@ import java.util.regex.Pattern
 @Field static final int DEFAULT_CACHE_TIMEOUT_MS = 30000
 // Consecutive emergency-ack poll errors tolerated before giving up (10 * >=30s floor ~= 5 min)
 @Field static final int MAX_EMERGENCY_POLL_ERRORS = 10
+// Pushover resets every account's quota at 00:00 Central Time on the 1st of each month
+@Field static final String QUOTA_RESET_ZONE = "America/Chicago"
+// The keys in clear by "<device id>:<setting name>", as [ciphertext, plaintext]: decrypt() costs
+// about 350 ms on a C-8 Pro and 830 ms on a C-7, and a send or a device page render needs both keys
+@Field static final ConcurrentHashMap<String, List<String>> KEY_CACHE = new ConcurrentHashMap<>()
+@Field static final List<String> KEY_SETTINGS = ["apiKey", "userKey"]
 
 def logsOff(){
     log.warn "debug logging disabled..."
@@ -174,10 +186,16 @@ def logsOff(){
 }
 
 def installed() {
+    storeKeys()
     initialize()
 }
 
+def uninstalled() {
+    KEY_SETTINGS.each { KEY_CACHE.remove("${device.id}:${it}".toString()) }
+}
+
 def updated() {
+    storeKeys()
     initialize()
 
     if (logEnable) {
@@ -196,8 +214,7 @@ def initialize() {
     state.version = version()
 
     // key tracking (must use atomicState!)
-    atomicState.lastApiKey = ""
-    atomicState.lastUserKey = ""
+    atomicState.keyFingerprint = ""
 
     // Separate timestamps and caches for each method
     atomicState.lastDeviceOptionsFetch = 0
@@ -215,17 +232,91 @@ def initialize() {
 }
 
 private boolean keyFormatIsValid() {
+    String apiKey = pushoverKey("apiKey")
+    String userKey = pushoverKey("userKey")
     return apiKey?.matches('[A-Za-z0-9]{30}') && userKey?.matches('[A-Za-z0-9]{30}')
+}
+
+// ---- Keys ---------------------------------------------------------------------------------
+// With encryptKeys on, the API and user keys are stored only encrypted (hub key, encrypt()), so
+// neither the device page, /device/fullJson, a backup read on another machine nor a screenshot
+// shows them. A key typed on the device page is moved there on Save, and by any command if it was
+// set another way (after a switch from another driver, say). With encryptKeys off, the keys stay
+// in the plain settings other Pushover drivers read, and turning it off writes them back there.
+
+// A key typed on the device page and not yet stored, else the stored one; null when neither
+private String pushoverKey(String name) {
+    String typed = settings?."${name}"?.toString()?.trim()
+    if (typed) return typed
+    String cipher = state."${name}Enc"
+    if (!cipher) return null
+    String cacheKey = "${device.id}:${name}".toString()
+    List<String> hit = KEY_CACHE.get(cacheKey)
+    if (hit != null && hit[0] == cipher) return hit[1]
+    String plain = decrypt(cipher)
+    if (!plain) {
+        // null: encrypted by another hub, whose key this one lacks (a backup restored onto new hardware)
+        log.error "The stored Pushover ${name == 'apiKey' ? 'API' : 'User'} Key cannot be decrypted on this hub (restored from another hub?): enter it again on the device page"
+        return null
+    }
+    KEY_CACHE.put(cacheKey, [cipher, plain])
+    return plain
+}
+
+// encryptKeys on: moves typed keys into state, encrypted, and removes the settings. Off: writes
+// any stored key back to its setting and drops the encrypted copy. Also removes the copies in
+// clear that earlier versions kept to detect a key change
+private void storeKeys() {
+    // Earlier versions wrote these with atomicState; removed through both before state is read,
+    // since an atomicState change made after the first state access can be lost when state is saved
+    if (atomicState.lastApiKey != null || atomicState.lastUserKey != null) {
+        atomicState.remove("lastApiKey")
+        atomicState.remove("lastUserKey")
+    }
+    KEY_SETTINGS.each { String name ->
+        String typed = settings?."${name}"?.toString()?.trim()
+        if (!encryptKeys) {
+            if (state."${name}Enc" == null) return
+            // A key typed while turning encryption off wins over the stored one
+            String plain = typed ?: pushoverKey(name)
+            if (plain && !typed) device.updateSetting(name, [value: plain, type: "text"])
+            state.remove("${name}Enc".toString())
+            state.remove("${name}Hint".toString())
+            KEY_CACHE.remove("${device.id}:${name}".toString())
+            return
+        }
+        if (!typed) return
+        String cipher = encrypt(typed)
+        state."${name}Enc" = cipher
+        state."${name}Hint" = typed.length() > 4 ? typed.substring(typed.length() - 4) : ""
+        KEY_CACHE.put("${device.id}:${name}".toString(), [cipher, typed])
+        device.removeSetting(name)
+    }
+    state.remove("lastApiKey")
+    state.remove("lastUserKey")
+}
+
+// "(stored: ••••abcd)" after a field's title once a key is stored: the last 4 characters let the
+// key be matched against pushover.net without showing it
+private String storedKeyHint(String name) {
+    if (!state."${name}Enc") return ""
+    return " (stored: ••••${state."${name}Hint" ?: ''}; enter a new one to replace it)"
+}
+
+// Detects a key change without keeping the keys: the first 16 hex digits of a SHA-256
+private String keyFingerprint(String apiKey, String userKey) {
+    byte[] digest = MessageDigest.getInstance("SHA-256").digest("${apiKey}:${userKey}".toString().getBytes("UTF-8"))
+    return digest.encodeHex().toString().substring(0, 16)
 }
 
 // Check if keys have changed and handle invalidation of all caches if they have
 private boolean checkAndHandleKeyChanges() {
-    if (atomicState.lastApiKey != apiKey || atomicState.lastUserKey != userKey) {
+    String fingerprint = keyFingerprint(pushoverKey("apiKey"), pushoverKey("userKey"))
+    if (atomicState.keyFingerprint != fingerprint) {
         if (logEnable) log.debug "API keys have changed, invalidating all caches"
 
-        // Update the stored keys
-        atomicState.lastApiKey = apiKey
-        atomicState.lastUserKey = userKey
+        // Record the keys' fingerprint
+        atomicState.keyFingerprint = fingerprint
 
         // Explicitly invalidate all caches
         atomicState.cachedDeviceOptions = null
@@ -239,6 +330,8 @@ private boolean checkAndHandleKeyChanges() {
 }
 
 def getDeviceOptions(){
+    String apiKey = pushoverKey("apiKey")
+    String userKey = pushoverKey("userKey")
     if (logEnable) log.debug "Validating Keys and Generating Device List..."
 
     def deviceOptions = []
@@ -315,6 +408,8 @@ def getCachedDeviceOptions() {
 }
 
 def getSoundOptions() {
+    String apiKey = pushoverKey("apiKey")
+    String userKey = pushoverKey("userKey")
     if (logEnable) log.debug "Generating Notification List..."
     def myOptions =[]
     if (keyFormatIsValid()) {
@@ -391,6 +486,9 @@ def deviceNotification(message) {
         log.warn "deviceNotification() - No message text; nothing sent"
         return
     }
+    storeKeys()
+    String apiKey = pushoverKey("apiKey")
+    String userKey = pushoverKey("userKey")
 
     def customPriority = null
     def customTitle = null
@@ -435,6 +533,9 @@ def deviceNotification(message) {
     	priority = customPriority
     	if (logEnable) log.debug "Pushover processed priority (${priority}): ${message}"
     }
+
+    // After a 429 (monthly quota used up), nothing is sent until the reset
+    if (quotaHeld()) return
 
     // HTML processing - OPTIMIZATION: Chained replace operations
     if(message.contains("[HTML]")){
@@ -768,6 +869,9 @@ def deviceNotification(message) {
             updateLimits(e.response?.headers)
             log.error "deviceNotification() - PushOver Server Returned: ${e.message}"
             log.error "deviceNotification() - Response body: ${e.response?.data?.errors}"
+            // Pushover documents a 429 only as the account's quota used up, and asks clients not
+            // to repeat a 4xx: hold every send until the reset
+            if (e.statusCode == 429) holdForQuota()
         }
         catch (Exception e) {
             // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
@@ -801,9 +905,45 @@ private void setLimits(limit, remaining, reset) {
     sendEvent(name:"messagesRemaining", value: "${remaining}")
     sendEvent(name:"limitReset", value: "${reset}")
     sendEvent(name:"limitResetDate", value: new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(((long) reset) * 1000)))
+    state.quotaReset = reset as Long
+    // Messages left (getMsgLimits after a plan change, say) lift a hold
+    if ((remaining as long) > 0) state.remove("quotaHoldUntil")
+}
+
+// Whether sends are held after a 429; the first held-back message of a hold logs a warning
+private boolean quotaHeld() {
+    Long until = state.quotaHoldUntil as Long
+    if (until == null) return false
+    if (now() >= until) {
+        state.remove("quotaHoldUntil")
+        return false
+    }
+    if (logEnable) log.debug "deviceNotification() - Message not sent: the monthly quota is used up"
+    return true
+}
+
+// Holds sends until the reset in the last limit headers, else the next 1st at 00:00 Central Time
+private void holdForQuota() {
+    Long reset = state.quotaReset as Long
+    long until = (reset != null && reset * 1000 > now()) ? reset * 1000 : nextQuotaReset()
+    state.quotaHoldUntil = until
+    log.warn "deviceNotification() - Pushover answered 429 (monthly quota used up); nothing is sent until " +
+             new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(until)) + ", or until getMsgLimits shows messages left"
+}
+
+private long nextQuotaReset() {
+    Calendar c = Calendar.getInstance(TimeZone.getTimeZone(QUOTA_RESET_ZONE))
+    c.setTimeInMillis(now())
+    c.set(Calendar.DAY_OF_MONTH, 1)
+    c.set(Calendar.HOUR_OF_DAY, 0); c.set(Calendar.MINUTE, 0); c.set(Calendar.SECOND, 0); c.set(Calendar.MILLISECOND, 0)
+    c.add(Calendar.MONTH, 1)
+    return c.getTimeInMillis()
 }
 
 def getMsgLimits() {
+    storeKeys()
+    String apiKey = pushoverKey("apiKey")
+    String userKey = pushoverKey("userKey")
 
     if (keyFormatIsValid()) {
 
@@ -861,6 +1001,9 @@ private void clearEmergencyTracking() {
 }
 
 def checkEmergencyReceipt() {
+    storeKeys()
+    String apiKey = pushoverKey("apiKey")
+    String userKey = pushoverKey("userKey")
     def receipt = state.emergencyReceipt
     if (!receipt) {
         if (logEnable) log.debug "checkEmergencyReceipt() - No receipt to check"
@@ -932,6 +1075,9 @@ def checkEmergencyReceipt() {
 }
 
 def cancelEmergencyMessage() {
+    storeKeys()
+    String apiKey = pushoverKey("apiKey")
+    String userKey = pushoverKey("userKey")
     def receipt = state.emergencyReceipt
     if (!receipt) {
         log.warn "cancelEmergencyMessage() - No emergency receipt found in state"

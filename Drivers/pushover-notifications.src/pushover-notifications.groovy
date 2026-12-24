@@ -115,7 +115,7 @@ metadata {
         // With encryptKeys on, the keys are stored encrypted and their fields cleared on Save; a blank field keeps the stored key
         input name: "apiKey", type: encryptKeys ? "password" : "text", title: "API Key:" + storedKeyHint("apiKey"), description: "Pushover API Key", required: !state.apiKeyEnc
         input name: "userKey", type: encryptKeys ? "password" : "text", title: "User Key:" + storedKeyHint("userKey"), description: "Pushover User Key", required: !state.userKeyEnc
-        input name: "encryptKeys", type: "bool", title: "Store the API and User keys encrypted", description: "The keys no longer show on this page or in the device data. Turn this off and Save before switching this device to another driver, such as the built-in Pushover driver, or both keys must be entered again. Encrypted keys can be read only on this hub: after a migration to new hardware, enter them again.", defaultValue: false
+        input name: "encryptKeys", type: "bool", title: "Store the API and User keys encrypted", description: "The keys no longer show on this page or in the device data. Turn this off and Save before switching this device to another driver, such as the built-in Pushover driver, or before making the backup for a move to a new hub. Otherwise both keys must be entered again.", defaultValue: false
         input name: "cacheRefreshInterval", type: "number", title: "Set cache refresh interval (seconds)", description: "Must be high enough to avoid throttling by Pushover API server", required: true, range: "30..10800", defaultValue: 30
        	if (keyFormatIsValid()) {
             def deviceOptions = getCachedDeviceOptions()

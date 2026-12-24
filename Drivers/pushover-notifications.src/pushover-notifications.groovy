@@ -37,6 +37,7 @@
 *       2026-11-26 @neerav.modi          Fix 400 error in deviceNotification() from unquoted multipart boundary
 *       2026-12-11 @hubitrep             Network errors no longer escape (the device page keeps its preferences); a non-image attachment sends the text alone; formatting codes no longer swallow or leak text; an over-long URL goes into the message instead of losing it; the limit attributes update from every reply; limitResetDate uses a 12-hour clock; text messages end with the multipart closing delimiter
 *       2026-12-12 @hubitrep             After a 429 (monthly quota used up), sends are held until the quota resets instead of being refused one by one; getMsgLimits showing messages left lifts the hold
+*       2026-12-24 @hubitrep             Optional encrypted storage for the API and User keys, off by default; turning it off writes the keys back to their settings, so switching to another Pushover driver still works
 *
 *   Inspired by original work for SmartThings by: Zachary Priddy, https://zpriddy.com, me@zpriddy.com
 *
@@ -86,7 +87,7 @@ import java.util.concurrent.ConcurrentHashMap
 import groovyx.net.http.HttpResponseException
 import groovy.transform.Field
 
-def version() {return "v1.0.20261212"}
+def version() {return "v1.0.20261224"}
 
 metadata {
     definition (name: "Pushover", namespace: "ogiewon", author: "Dan Ogorchock", importUrl: "https://raw.githubusercontent.com/ogiewon/Hubitat/master/Drivers/pushover-notifications.src/pushover-notifications.groovy", singleThreaded:true) {
